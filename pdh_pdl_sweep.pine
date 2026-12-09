@@ -1,0 +1,285 @@
+//@version=6
+// PDH/PDL Sweep Reversal — v1
+// Setup: price closes past the previous RTH high/low (2nd or 3rd touch of the day),
+// doesn't push more than X points through, prints an engulfing candle, then breaks
+// the most recent swing. Alert fires on the BOS candle close.
+// Runs as a strategy so it can be backtested; alerts come from alert() calls.
+strategy("PDH/PDL Sweep Reversal", overlay = true, initial_capital = 10000, commission_type = strategy.commission.cash_per_contract, commission_value = 0.62, slippage = 1, process_orders_on_close = true, pyramiding = 0, max_labels_count = 500)
+
+// ── Inputs ──────────────────────────────────────────────
+grpS = "Session"
+sessStr   = input.session("1900-0000", "Trading window (NY time)", group = grpS, tooltip = "Asia = 1900-0000, NY = 0930-1130")
+rthStr    = input.session("0930-1600", "Regular session used for PDH/PDL", group = grpS)
+flatAtEnd = input.bool(true, "Close open trades when window ends", group = grpS)
+
+grpL = "Levels"
+minTouch = input.int(2, "First touch to trade", minval = 1, group = grpL)
+maxTouch = input.int(3, "Last touch to trade", minval = 1, group = grpL)
+maxPen   = input.float(5.0, "Max points past level before setup is dead", minval = 0, group = grpL)
+touchGap = input.float(10.0, "Points price must move away before a new touch counts", minval = 0, group = grpL, tooltip = "Stops 1-minute chop around the level from counting as several touches")
+
+grpE = "Entry"
+pivLen     = input.int(3, "Swing strength (bars each side)", minval = 1, group = grpE)
+bosOnClose = input.bool(true, "BOS needs a candle close (off = wick counts)", group = grpE)
+cancelBars = input.int(15, "Cancel setup after X bars with no BOS", minval = 1, group = grpE)
+
+grpR = "Risk"
+contracts  = input.int(2, "Contracts", minval = 1, group = grpR, tooltip = "Need 2+ for partials to work")
+stopTicks  = input.int(4, "Stop ticks past sweep wick", minval = 0, group = grpR)
+maxStopPts = input.float(0.0, "Max stop size in points (0 = no max)", minval = 0, group = grpR)
+tp1R       = input.float(1.0, "Partial target (R)", minval = 0.1, step = 0.1, group = grpR)
+partialPct = input.int(50, "Partial size %", minval = 1, maxval = 100, group = grpR)
+targetMode = input.string("Fixed R", "Final target", options = ["Fixed R", "Previous day mid", "VWAP"], group = grpR)
+tp2R       = input.float(2.0, "Final target (R), used when target = Fixed R", minval = 0.1, step = 0.1, group = grpR)
+moveBE     = input.bool(true, "Move stop to breakeven after partial", group = grpR)
+dailyLoss  = input.float(500, "Daily loss limit ($)", minval = 1, group = grpR)
+
+grpB = "Bias filter"
+biasMode = input.string("None", "Bias", options = ["None", "Higher timeframe EMA"], group = grpB)
+biasTf   = input.timeframe("60", "Bias timeframe", group = grpB)
+biasLen  = input.int(50, "Bias EMA length", minval = 1, group = grpB)
+
+grpV = "VWAP"
+useVwapFilter = input.bool(false, "Sweep must go outside VWAP band", group = grpV)
+bandMult      = input.float(1.0, "Band width (std devs)", minval = 0.1, step = 0.1, group = grpV)
+showVwap      = input.bool(true, "Show VWAP, bands and mid level", group = grpV)
+
+grpN = "News days"
+skipDates = input.text_area("", "Dates to skip (YYYY-MM-DD)", group = grpN, tooltip = "One per line or comma-separated, e.g. 2026-10-14. TradingView scripts can't read the economic calendar, so add CPI / FOMC / jobs-report days here. No alerts or trades on these days.")
+
+discordFmt = input.bool(false, "Format alerts for a Discord webhook", group = "Alerts", tooltip = "Turn on when the alert sends to a Discord webhook URL. Discord only accepts {\"content\": ...} JSON.")
+
+showDebug = input.bool(true, "Show debug labels", group = "Debug", tooltip = "Labels every step: touches, sweeps, engulfing, cancels, skipped entries")
+
+strategy.risk.max_intraday_loss(dailyLoss, strategy.cash)
+
+f(x) => str.tostring(x, format.mintick)
+
+msg(string t) => discordFmt ? "{\"content\": \"" + t + "\"}" : t
+
+dbg(float y, string txt, color col, bool below) =>
+    if showDebug
+        label.new(bar_index, y, txt, color = col, textcolor = color.white, size = size.small, style = below ? label.style_label_up : label.style_label_down, yloc = below ? yloc.belowbar : yloc.abovebar)
+
+// ── Sessions ────────────────────────────────────────────
+tz        = "America/New_York"
+inSess    = not na(time(timeframe.period, sessStr, tz))
+inRTH     = not na(time(timeframe.period, rthStr, tz))
+sessEnded = inSess[1] and not inSess
+
+today   = str.format_time(time, "yyyy-MM-dd", tz)
+newsDay = str.length(skipDates) > 0 and str.contains(skipDates, today)
+active  = inSess and not newsDay
+
+if inSess and not inSess[1] and newsDay
+    dbg(high, "News day: skipped", color.purple, false)
+
+// ── Previous RTH high/low ───────────────────────────────
+var float rthHi = na
+var float rthLo = na
+var float pdh   = na
+var float pdl   = na
+var int pdhTouches = 0
+var int pdlTouches = 0
+var bool pdhAway = true
+var bool pdlAway = true
+
+if inRTH and not inRTH[1]
+    rthHi := high
+    rthLo := low
+else if inRTH
+    rthHi := math.max(rthHi, high)
+    rthLo := math.min(rthLo, low)
+
+if inRTH[1] and not inRTH and not na(rthHi)
+    pdh := rthHi
+    pdl := rthLo
+    pdhTouches := 0
+    pdlTouches := 0
+    pdhAway := true
+    pdlAway := true
+
+// ── Swings, candles, bias ───────────────────────────────
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+var float lastSwingHi = na
+var float lastSwingLo = na
+if not na(ph)
+    lastSwingHi := ph
+if not na(pl)
+    lastSwingLo := pl
+
+// Engulfing = candle flips color and closes past the prior candle's open.
+// The open isn't checked: on 1m futures the next bar often opens a tick off the prior close.
+bullEngulf = close > open and close[1] < open[1] and close > open[1]
+bearEngulf = close < open and close[1] > open[1] and close < open[1]
+
+htfEma  = request.security(syminfo.tickerid, biasTf, ta.ema(close, biasLen)[1], lookahead = barmerge.lookahead_on)
+longOk  = biasMode == "None" or close > htfEma
+shortOk = biasMode == "None" or close < htfEma
+
+[vwapV, vwUp, vwDn] = ta.vwap(hlc3, timeframe.change("D"), bandMult)
+pdMid = (pdh + pdl) / 2
+
+longTarget(float entry, float risk) => targetMode == "Previous day mid" ? pdMid : targetMode == "VWAP" ? vwapV : entry + risk * tp2R
+shortTarget(float entry, float risk) => targetMode == "Previous day mid" ? pdMid : targetMode == "VWAP" ? vwapV : entry - risk * tp2R
+
+// ── Long setup: sweep of PDL ────────────────────────────
+// 0 = waiting, 1 = swept (need engulfing), 2 = engulfed (need BOS)
+var int   lState = 0
+var float lExt   = na
+var float lBos   = na
+var int   lBar   = 0
+var float lStop  = na
+var bool  lBand  = false
+bool longSignal  = false
+
+crossDownPdl = active and not na(pdl) and close < pdl and close[1] >= pdl and pdlAway
+if crossDownPdl
+    pdlTouches += 1
+    pdlAway := false
+    string why = lState != 0 ? "already watching" : pdlTouches < minTouch or pdlTouches > maxTouch ? "wrong touch #" : na(lastSwingHi) or lastSwingHi <= close ? "no swing above" : ""
+    if why == ""
+        lState := 1
+        lExt   := low
+        lBos   := lastSwingHi
+        lBar   := bar_index
+        lBand  := false
+        alert(msg("Heads up: PDL swept (touch #" + str.tostring(pdlTouches) + ") on " + syminfo.ticker + ", watching for engulfing + BOS above " + f(lBos)), alert.freq_once_per_bar_close)
+    dbg(low, "PDL touch #" + str.tostring(pdlTouches) + (why == "" ? "\nARMED, BOS > " + f(lBos) : "\n" + why), why == "" ? color.green : color.gray, true)
+
+if lState > 0
+    lExt := math.min(lExt, low)
+    lBand := lBand or low < vwDn
+    string why = lExt < pdl - maxPen ? "too far past PDL" : bar_index - lBar > cancelBars ? "no BOS in time" : not active ? "window closed" : ""
+    if why != ""
+        lState := 0
+        dbg(low, "cancel: " + why, color.orange, true)
+
+if lState == 1 and bar_index > lBar and bullEngulf
+    lState := 2
+    dbg(low, "engulfing", color.blue, true)
+
+if lState == 2
+    bool brk = bosOnClose ? close > lBos : high > lBos
+    if brk
+        float stp = lExt - stopTicks * syminfo.mintick
+        float rsk = close - stp
+        string skip = rsk <= 0 ? "bad stop" : maxStopPts > 0 and rsk > maxStopPts ? "stop too big" : not longOk ? "against bias" : useVwapFilter and not lBand ? "never outside VWAP band" : longTarget(close, rsk) <= close ? "target behind entry" : strategy.position_size != 0 ? "already in a trade" : ""
+        if skip == ""
+            longSignal := true
+            lStop := stp
+        else
+            dbg(low, "BOS, skipped: " + skip, color.orange, true)
+        lState := 0
+
+// ── Short setup: sweep of PDH ───────────────────────────
+var int   sState = 0
+var float sExt   = na
+var float sBos   = na
+var int   sBar   = 0
+var float sStop  = na
+var bool  sBand  = false
+bool shortSignal = false
+
+crossUpPdh = active and not na(pdh) and close > pdh and close[1] <= pdh and pdhAway
+if crossUpPdh
+    pdhTouches += 1
+    pdhAway := false
+    string why = sState != 0 ? "already watching" : pdhTouches < minTouch or pdhTouches > maxTouch ? "wrong touch #" : na(lastSwingLo) or lastSwingLo >= close ? "no swing below" : ""
+    if why == ""
+        sState := 1
+        sExt   := high
+        sBos   := lastSwingLo
+        sBar   := bar_index
+        sBand  := false
+        alert(msg("Heads up: PDH swept (touch #" + str.tostring(pdhTouches) + ") on " + syminfo.ticker + ", watching for engulfing + BOS below " + f(sBos)), alert.freq_once_per_bar_close)
+    dbg(high, "PDH touch #" + str.tostring(pdhTouches) + (why == "" ? "\nARMED, BOS < " + f(sBos) : "\n" + why), why == "" ? color.red : color.gray, false)
+
+if sState > 0
+    sExt := math.max(sExt, high)
+    sBand := sBand or high > vwUp
+    string why = sExt > pdh + maxPen ? "too far past PDH" : bar_index - sBar > cancelBars ? "no BOS in time" : not active ? "window closed" : ""
+    if why != ""
+        sState := 0
+        dbg(high, "cancel: " + why, color.orange, false)
+
+if sState == 1 and bar_index > sBar and bearEngulf
+    sState := 2
+    dbg(high, "engulfing", color.blue, false)
+
+if sState == 2
+    bool brk = bosOnClose ? close < sBos : low < sBos
+    if brk
+        float stp = sExt + stopTicks * syminfo.mintick
+        float rsk = stp - close
+        string skip = rsk <= 0 ? "bad stop" : maxStopPts > 0 and rsk > maxStopPts ? "stop too big" : not shortOk ? "against bias" : useVwapFilter and not sBand ? "never outside VWAP band" : shortTarget(close, rsk) >= close ? "target behind entry" : strategy.position_size != 0 ? "already in a trade" : ""
+        if skip == ""
+            shortSignal := true
+            sStop := stp
+        else
+            dbg(high, "BOS, skipped: " + skip, color.orange, false)
+        sState := 0
+
+// A level is "left" once price closes far enough back on the other side
+if not na(pdl) and close >= pdl + touchGap
+    pdlAway := true
+if not na(pdh) and close <= pdh - touchGap
+    pdhAway := true
+
+// ── Orders ──────────────────────────────────────────────
+var int   dir     = 0
+var float entryPx = na
+var float curStop = na
+var float tp1Px   = na
+var float tp2Px   = na
+
+if dir != 0 and strategy.position_size == 0 and strategy.position_size[1] != 0
+    dir := 0
+
+if longSignal
+    entryPx := close
+    curStop := lStop
+    float r = entryPx - curStop
+    tp2Px := longTarget(entryPx, r)
+    tp1Px := math.min(entryPx + r * tp1R, entryPx + (tp2Px - entryPx) / 2)
+    dir := 1
+    strategy.entry("Long", strategy.long, qty = contracts)
+    alert(msg("LONG " + syminfo.ticker + " | entry " + f(entryPx) + " | stop " + f(curStop) + " | TP1 " + f(tp1Px) + " | TP2 " + f(tp2Px)), alert.freq_once_per_bar_close)
+else if shortSignal
+    entryPx := close
+    curStop := sStop
+    float r = curStop - entryPx
+    tp2Px := shortTarget(entryPx, r)
+    tp1Px := math.max(entryPx - r * tp1R, entryPx - (entryPx - tp2Px) / 2)
+    dir := -1
+    strategy.entry("Short", strategy.short, qty = contracts)
+    alert(msg("SHORT " + syminfo.ticker + " | entry " + f(entryPx) + " | stop " + f(curStop) + " | TP1 " + f(tp1Px) + " | TP2 " + f(tp2Px)), alert.freq_once_per_bar_close)
+
+// Breakeven once the partial has filled
+if moveBE and dir != 0 and math.abs(strategy.position_size) > 0 and math.abs(strategy.position_size) < contracts
+    curStop := entryPx
+
+if dir == 1
+    strategy.exit("L-TP1", "Long", qty_percent = partialPct, limit = tp1Px, stop = curStop)
+    strategy.exit("L-TP2", "Long", limit = tp2Px, stop = curStop)
+else if dir == -1
+    strategy.exit("S-TP1", "Short", qty_percent = partialPct, limit = tp1Px, stop = curStop)
+    strategy.exit("S-TP2", "Short", limit = tp2Px, stop = curStop)
+
+if flatAtEnd and sessEnded and strategy.position_size != 0
+    strategy.close_all(comment = "Window closed")
+
+// ── Visuals ─────────────────────────────────────────────
+bgcolor(active ? color.new(color.blue, 93) : inSess ? color.new(color.gray, 85) : na, title = "Trading window (gray = news day)")
+plot(pdh, "PDH", color.red, 2, plot.style_linebr)
+plot(pdl, "PDL", color.green, 2, plot.style_linebr)
+plot(showVwap ? pdMid : na, "Mid level", color.gray, 1, plot.style_linebr)
+plot(showVwap ? vwapV : na, "VWAP", color.blue, 1)
+plot(showVwap ? vwUp : na, "VWAP upper band", color.new(color.green, 40), 1)
+plot(showVwap ? vwDn : na, "VWAP lower band", color.new(color.green, 40), 1)
+plot(dir != 0 ? curStop : na, "Stop", color.gray, 1, plot.style_linebr)
+plot(dir != 0 ? tp1Px : na, "TP1", color.teal, 1, plot.style_linebr)
+plot(dir != 0 ? tp2Px : na, "TP2", color.aqua, 1, plot.style_linebr)
+plotshape(longSignal, "Long", shape.triangleup, location.belowbar, color.green, size = size.small)
+plotshape(shortSignal, "Short", shape.triangledown, location.abovebar, color.red, size = size.small)
